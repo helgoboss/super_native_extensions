@@ -30,6 +30,8 @@ pub type PlatformDropContextId = IsolateId;
 pub struct DropManager {
     weak_self: Late<Weak<Self>>,
     invoker: Late<AsyncMethodInvoker>,
+    #[cfg(target_os = "windows")]
+    engine_destroy_notification: std::cell::OnceCell<crate::util::DropNotifier>,
     contexts: RefCell<HashMap<PlatformDropContextId, Rc<PlatformDropContext>>>,
 }
 
@@ -168,6 +170,8 @@ impl DropManager {
         Self {
             weak_self: Late::new(),
             invoker: Late::new(),
+            #[cfg(target_os = "windows")]
+            engine_destroy_notification: std::cell::OnceCell::new(),
             contexts: RefCell::new(HashMap::new()),
         }
         .register("DropManager")
@@ -203,6 +207,24 @@ impl DropManager {
             self.weak_self.clone(),
         )?);
         context.assign_weak_self(Rc::downgrade(&context));
+        #[cfg(target_os = "windows")]
+        {
+            let engine_context = irondash_engine_context::EngineContext::get()?;
+            self.engine_destroy_notification.get_or_init(|| {
+                let weak_self = self.weak_self.clone();
+                let handle = engine_context.register_destroy_notification(move |engine_handle| {
+                    if let Some(manager) = weak_self.upgrade() {
+                        manager
+                            .contexts
+                            .borrow_mut()
+                            .retain(|_, context| context.engine_handle() != engine_handle);
+                    }
+                });
+                crate::util::DropNotifier::new(move || {
+                    engine_context.unregister_destroy_notification(handle);
+                })
+            });
+        }
         self.contexts.borrow_mut().insert(isolate, context);
         Ok(())
     }

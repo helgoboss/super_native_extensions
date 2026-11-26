@@ -51,11 +51,12 @@ use super::{
 };
 
 pub struct PlatformDropContext {
+    engine_handle: i64,
     id: PlatformDropContextId,
     weak_self: Late<Weak<Self>>,
     view: HWND,
     delegate: Weak<dyn PlatformDropContextDelegate>,
-    hook: Late<HWINEVENTHOOK>,
+    hook: Cell<Option<HWINEVENTHOOK>>,
     next_session_id: Cell<i64>,
     current_session: RefCell<Option<Rc<Session>>>,
 }
@@ -83,11 +84,12 @@ impl PlatformDropContext {
     ) -> NativeExtensionsResult<Self> {
         let view = EngineContext::get()?.get_flutter_view(engine_handle)?;
         Ok(Self {
+            engine_handle,
             id,
             weak_self: Late::new(),
             view: HWND(view),
             delegate,
-            hook: Late::new(),
+            hook: Cell::new(None),
             next_session_id: Cell::new(0),
             current_session: RefCell::new(None),
         })
@@ -102,32 +104,37 @@ impl PlatformDropContext {
         _event: u32,
         hwnd: HWND,
         idobject: i32,
-        _idchild: i32,
+        idchild: i32,
         _ideventthread: u32,
         _dwmseventtime: u32,
     ) {
-        if idobject != OBJID_WINDOW.0 {
+        if idobject != OBJID_WINDOW.0 || idchild != 0 {
             return;
         }
-        let hook_hwnd = HOOK_TO_HWND.try_with(|a| a.borrow().get(&hwineventhook.0).cloned());
-        match hook_hwnd {
-            Ok(hook_hwnd) => {
-                if let Some(hook_hwnd) = hook_hwnd {
-                    if hook_hwnd == hwnd {
-                        RevokeDragDrop(hook_hwnd).ok_log();
-                    }
-                }
+        let registered = HOOK_TO_HWND.try_with(|hooks| {
+            let mut hooks = hooks.borrow_mut();
+            if hooks.get(&hwineventhook.0) == Some(&hwnd) {
+                hooks.remove(&hwineventhook.0)
+            } else {
+                None
             }
-            Err(_) => {
-                // ignore - shutting down
-            }
+        });
+        if let Ok(Some(hwnd)) = registered {
+            RevokeDragDrop(hwnd).ok_log();
         }
+    }
+
+    pub fn engine_handle(&self) -> i64 {
+        // Dart includes the API version in bits 48–55. Destruction callbacks carry the raw handle.
+        self.engine_handle & !(0xff << 48)
     }
 
     pub fn assign_weak_self(&self, weak_self: Weak<Self>) {
         self.weak_self.set(weak_self.clone());
         let target: IDropTarget = DropTarget::new(self.view, weak_self).into();
         unsafe {
+            // A replacement target takes ownership of this HWND from the old context.
+            HOOK_TO_HWND.with(|hooks| hooks.borrow_mut().retain(|_, hwnd| *hwnd != self.view));
             if RevokeDragDrop(self.view).is_ok() {
                 warn!("Flutter HWND had already a drop target registered!");
             }
@@ -141,9 +148,10 @@ impl PlatformDropContext {
                     eprintln!("**");
                 }
                 Result::<(), _>::Err(err).ok_log();
+                return;
             }
 
-            // Unregistering in drop is too late as the HWND is already destroyed.
+            // The view can be destroyed before the context is dropped.
             // Instead we setup hook for OBJECT_DESTROY and revoke drop target there.
             let hook = SetWinEventHook(
                 EVENT_OBJECT_DESTROY,
@@ -154,7 +162,13 @@ impl PlatformDropContext {
                 GetCurrentThreadId(),
                 WINEVENT_INCONTEXT,
             );
-            self.hook.set(hook);
+            if hook.0 == 0 {
+                let err = windows::core::Error::from_win32();
+                RevokeDragDrop(self.view).ok_log();
+                Result::<(), _>::Err(err).ok_log();
+                return;
+            }
+            self.hook.set(Some(hook));
             HOOK_TO_HWND.with(|a| a.borrow_mut().insert(hook.0, self.view));
         }
     }
@@ -442,12 +456,14 @@ impl PlatformDropContext {
 
 impl Drop for PlatformDropContext {
     fn drop(&mut self) {
-        unsafe {
-            let hook = *self.hook;
-            UnhookWinEvent(hook);
-            HOOK_TO_HWND
-                .try_with(|a| a.borrow_mut().remove(&hook.0))
-                .ok();
+        if let Some(hook) = self.hook.get() {
+            let registered = HOOK_TO_HWND.try_with(|hooks| hooks.borrow_mut().remove(&hook.0));
+            unsafe {
+                UnhookWinEvent(hook);
+                if let Ok(Some(hwnd)) = registered {
+                    RevokeDragDrop(hwnd).ok_log();
+                }
+            }
         }
     }
 }

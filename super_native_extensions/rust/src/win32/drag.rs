@@ -48,6 +48,7 @@ struct DragSession {
 }
 
 pub struct PlatformDragContext {
+    engine_handle: i64,
     id: PlatformDragContextId,
     _view: HWND,
     delegate: Weak<dyn PlatformDragContextDelegate>,
@@ -129,12 +130,18 @@ impl PlatformDragContext {
         let view = EngineContext::get()?.get_flutter_view(engine_handle)?;
 
         Ok(Self {
+            engine_handle,
             id,
             _view: HWND(view),
             delegate,
             weak_self: Late::new(),
             current_session: RefCell::new(None),
         })
+    }
+
+    pub fn engine_handle(&self) -> i64 {
+        // Dart includes the API version in bits 48–55. Destruction callbacks carry the raw handle.
+        self.engine_handle & !(0xff << 48)
     }
 
     pub fn assign_weak_self(&self, weak_self: Weak<Self>) {
